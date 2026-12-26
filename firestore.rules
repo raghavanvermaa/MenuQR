@@ -56,6 +56,32 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
+    // Public child documents must never outlive the parent restaurant's visibility.
+    function isPublicRestaurant(restaurantId) {
+      let restaurant = get(/databases/$(database)/documents/restaurants/$(restaurantId)).data;
+      return restaurant.isPublished == true && restaurant.isSuspended == false;
+    }
+
+    // Redemption must change the pass in the very same atomic write as the restaurant.
+    function redeemsPassForRestaurant(passId, restaurantId) {
+      let passAfter = getAfter(/databases/$(database)/documents/premium_passes/$(passId)).data;
+      return passAfter.status == 'redeemed'
+        && passAfter.redeemedByUid == request.auth.uid
+        && passAfter.redeemedRestaurantId == restaurantId
+        && passAfter.redeemedAt == request.time;
+    }
+
+    function activatesRestaurantWithPass(passId, restaurantId) {
+      let restaurantAfter = getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)).data;
+      return restaurantAfter.ownerId == request.auth.uid
+        && restaurantAfter.isSuspended == false
+        && restaurantAfter.premiumPassId == passId
+        && restaurantAfter.plan == existing().tier
+        && restaurantAfter.subscriptionStatus == 'active'
+        && restaurantAfter.subscriptionExpiresAt == existing().expiresAt
+        && restaurantAfter.updatedAt == request.time;
+    }
+
     // --- Validation Blueprints ---
     function isValidProfile(data, uid) {
       return data.keys().hasAll(['id', 'fullName', 'email', 'phone', 'createdAt', 'updatedAt'])
@@ -396,7 +422,8 @@ service cloud.firestore {
             )
             && incoming().diff(existing()).affectedKeys().hasOnly(['dishCount', 'categoryCount', 'onboardingStep', 'updatedAt'])) ||
           // Action 4: Owner redemption of an active admin-issued Premium User ID pass
-          (existing().ownerId == request.auth.uid
+          (isVerifiedUser()
+            && existing().ownerId == request.auth.uid
             && existing().isSuspended == false
             && 'premiumPassId' in incoming()
             && isValidId(incoming().premiumPassId)
@@ -409,6 +436,7 @@ service cloud.firestore {
             && incoming().plan == get(/databases/$(database)/documents/premium_passes/$(incoming().premiumPassId)).data.tier
             && incoming().subscriptionStatus == 'active'
             && incoming().subscriptionExpiresAt == get(/databases/$(database)/documents/premium_passes/$(incoming().premiumPassId)).data.expiresAt
+            && redeemsPassForRestaurant(incoming().premiumPassId, restaurantId)
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'plan', 'subscriptionStatus', 'subscriptionExpiresAt', 'premiumPassId', 'updatedAt'
             ]))
@@ -439,12 +467,12 @@ service cloud.firestore {
       // 4b. Categories
       match /categories/{categoryId} {
         allow get: if isValidId(restaurantId) && isValidId(categoryId) && (
-          existing().isPublished == true ||
+          (existing().isPublished == true && isPublicRestaurant(restaurantId)) ||
           (isSignedIn() && existing().ownerId == request.auth.uid) ||
           isAdmin()
         );
         allow list: if (
-          existing().isPublished == true ||
+          (existing().isPublished == true && isPublicRestaurant(restaurantId)) ||
           (isSignedIn() && existing().ownerId == request.auth.uid) ||
           isAdmin()
         );
@@ -487,12 +515,12 @@ service cloud.firestore {
       // 4c. Menu Items (with Plan-Limit Enforcement)
       match /menu_items/{itemId} {
         allow get: if isValidId(restaurantId) && isValidId(itemId) && (
-          existing().isPublished == true ||
+          (existing().isPublished == true && isPublicRestaurant(restaurantId)) ||
           (isSignedIn() && existing().ownerId == request.auth.uid) ||
           isAdmin()
         );
         allow list: if (
-          existing().isPublished == true ||
+          (existing().isPublished == true && isPublicRestaurant(restaurantId)) ||
           (isSignedIn() && existing().ownerId == request.auth.uid) ||
           isAdmin()
         );
@@ -667,12 +695,14 @@ service cloud.firestore {
           (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
             'status', 'assignedEmail', 'expiresAt', 'notes', 'redeemedByUid', 'redeemedRestaurantId', 'redeemedAt'
           ])) ||
-          (existing().status == 'active'
+          (isVerifiedUser()
+            && existing().status == 'active'
             && (existing().assignedEmail == '' || existing().assignedEmail == request.auth.token.email)
             && incoming().status == 'redeemed'
             && incoming().redeemedByUid == request.auth.uid
             && isValidId(incoming().redeemedRestaurantId)
             && incoming().redeemedAt == request.time
+            && activatesRestaurantWithPass(passId, incoming().redeemedRestaurantId)
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'redeemedByUid', 'redeemedRestaurantId', 'redeemedAt'
             ]))

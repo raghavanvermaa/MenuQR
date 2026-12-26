@@ -1214,6 +1214,10 @@ export async function redeemPremiumPass(
   if (!currentUser) {
     throw new Error('Please sign in to activate a Premium User ID.');
   }
+  if (!currentUser.emailVerified) {
+    throw new Error('Verify your email before activating a Premium User ID.');
+  }
+  await currentUser.getIdToken(true);
 
   const passPath = `premium_passes/${passId}`;
   try {
